@@ -1,5 +1,52 @@
+import { Resolver } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { domainToASCII } from 'node:url';
+import disposableDomains from 'disposable-domains' with { type: 'json' };
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { isFrenchCountry, normalizeEmail } from './_lib.js';
+
+const resolver = new Resolver({ timeout: 1500, tries: 1 });
+const domainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const disposableDomainSet = new Set(disposableDomains);
+
+function emailDomain(email) {
+  const rawDomain = /^[^\s@]+@([^\s@]+)$/.exec(email)?.[1];
+  if (!rawDomain || /[/%\\?#:[\]]/.test(rawDomain)) return '';
+
+  const domain = domainToASCII(rawDomain);
+  if (domain.length > 253 || !domain.includes('.') || isIP(domain)) return '';
+  return domain.split('.').every(label => domainLabel.test(label)) ? domain : '';
+}
+
+function isDisposableEmailDomain(domain) {
+  const labels = domain.split('.');
+  for (let index = 0; index < labels.length - 1; index++) {
+    if (disposableDomainSet.has(labels.slice(index).join('.'))) return true;
+  }
+  return false;
+}
+
+async function acceptsMail(domain) {
+  try {
+    const records = await resolver.resolveMx(domain);
+    // A null MX (returned by Node with an empty exchange) explicitly rejects mail.
+    if (records.length) return records.some(({ exchange }) => exchange && exchange !== '.');
+  } catch (error) {
+    if (error.code === 'ENOTFOUND') return false;
+    if (error.code !== 'ENODATA') throw error;
+  }
+
+  // SMTP falls back to the domain's own address records when it has no MX.
+  const results = await Promise.allSettled([resolver.resolve4(domain), resolver.resolve6(domain)]);
+  if (results.some(result => result.status === 'fulfilled' && result.value.length)) return true;
+
+  for (const result of results) {
+    if (result.status === 'rejected' && !['ENODATA', 'ENOTFOUND'].includes(result.reason.code)) {
+      throw result.reason;
+    }
+  }
+  return false;
+}
 
 export function validatePassword(password) {
   const value = String(password || '').trim();
@@ -45,9 +92,10 @@ function sanitizeTracking(value) {
   };
 }
 
-export function validateSignupPayload(body) {
+export async function validateSignupPayload(body) {
   const errors = [];
   const email = normalizeEmail(body.email);
+  const domain = emailDomain(email);
   const phone = String(body.phone || '').trim();
   const countryCode = String(body.country_code || '').trim().toUpperCase();
   const timezone = String(body.timezone || '').trim();
@@ -57,7 +105,8 @@ export function validateSignupPayload(body) {
   if (!String(body.last_name || '').trim()) errors.push('Le nom est requis.');
   if (!String(body.fonction || '').trim()) errors.push('La fonction est requise.');
   if (!String(company.secteur || '').trim()) errors.push('Le secteur d’activité est requis.');
-  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.push('Un email valide est requis.');
+  if (!domain) errors.push('Un email valide est requis.');
+  else if (isDisposableEmailDomain(domain)) errors.push('Les adresses email temporaires ne sont pas acceptées. Utilisez une adresse email permanente.');
   if (!String(body.country || '').trim() || !countryCode) errors.push('Le pays est requis.');
   if (!body.cgv_accepted) errors.push('Vous devez accepter les CGV.');
 
@@ -73,8 +122,19 @@ export function validateSignupPayload(body) {
     if (!/^\d{14}$/.test(String(company.siret || '').replace(/\D/g, ''))) errors.push('Un SIRET valide est requis.');
   }
 
+  let status = 400;
+  if (!errors.length) {
+    try {
+      if (!await acceptsMail(domain)) errors.push('Le domaine de cette adresse email ne peut pas recevoir de messages.');
+    } catch (_) {
+      status = 503;
+      errors.push('La vérification de votre adresse email est momentanément indisponible. Veuillez réessayer.');
+    }
+  }
+
   return {
     errors,
+    status,
     normalized: {
       first_name: String(body.first_name || '').trim(),
       last_name: String(body.last_name || '').trim(),

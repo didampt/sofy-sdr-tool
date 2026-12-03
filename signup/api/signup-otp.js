@@ -88,8 +88,8 @@ export default async function handler(req, res) {
   const ipLimit = await rateLimit(`otp:ip:${ip}`, 12, 60 * 60);
   if (!ipLimit.ok) return json(res, 429, { error: 'Trop de demandes de code.', retry_after: ipLimit.retryAfter });
 
-  const { errors, normalized } = validateSignupPayload(body);
-  if (errors.length) return json(res, 400, { error: 'Validation failed', errors });
+  const { errors, normalized, status } = await validateSignupPayload(body);
+  if (errors.length) return json(res, status, { error: 'Validation failed', errors });
 
   const phoneLimit = await rateLimit(`otp:phone:${normalized.phone}`, 20, 60 * 60);
   if (!phoneLimit.ok) return json(res, 429, { error: 'Trop de demandes pour ce numéro.', retry_after: phoneLimit.retryAfter });

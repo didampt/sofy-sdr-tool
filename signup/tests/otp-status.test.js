@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Resolver } from 'node:dns/promises';
 import test from 'node:test';
 
 // Exercise handlers without production database, SMS, Slack or account writes.
@@ -23,7 +24,67 @@ async function call(handler, body) {
 }
 function reply(body, status = 200) { return new Response(JSON.stringify(body), { status }); }
 
+function dnsError(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+test('signup rejects disposable and non-mail domains before sending SMS or provisioning', async t => {
+  const lookupMx = t.mock.method(Resolver.prototype, 'resolveMx', async domain => {
+    if (domain === 'example.com') return [{ exchange: '', priority: 0 }];
+    if (domain === 'missing.invalid') throw dnsError('ENOTFOUND');
+    if (domain === 'no-mail.example' || domain === 'implicit-mx.example') throw dnsError('ENODATA');
+    if (domain === 'unavailable.example') throw dnsError('ETIMEOUT');
+    assert.fail(`Unexpected MX query for ${domain}`);
+  });
+  t.mock.method(Resolver.prototype, 'resolve4', async () => { throw dnsError('ENODATA'); });
+  t.mock.method(Resolver.prototype, 'resolve6', async domain => {
+    if (domain === 'implicit-mx.example') return ['2001:db8::1'];
+    throw dnsError('ENODATA');
+  });
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => reply({ ok: true }));
+
+  for (const [email, message] of [
+    [' Test@MAILINATOR.COM ', /temporaires/],
+    ['test@sub.mailinator.com', /temporaires/],
+    ['test@ｍailinator.com', /temporaires/],
+    ['test@yopmail.com', /temporaires/],
+    ['test@invalid..com', /email valide/]
+  ]) {
+    const result = await call(otpHandler, { ...payload, email });
+    assert.equal(result.status, 400, email);
+    assert.equal(result.body.errors.length, 1);
+    assert.match(result.body.errors[0], message);
+  }
+  assert.equal(lookupMx.mock.callCount(), 0);
+
+  for (const [email, status, message] of [
+    ['test@mailinator.com', 400, /temporaires/],
+    ['test@example.com', 400, /ne peut pas recevoir/],
+    ['test@missing.invalid', 400, /ne peut pas recevoir/],
+    ['test@no-mail.example', 400, /ne peut pas recevoir/],
+    ['test@unavailable.example', 503, /momentanément indisponible/]
+  ]) {
+    const input = { ...payload, email };
+    for (const [handler, body] of [
+      [otpHandler, input],
+      [signupHandler, input],
+      [signupHandler, { ...input, sms_verification_status: 'not_received' }]
+    ]) {
+      const result = await call(handler, body);
+      assert.equal(result.status, status, email);
+      assert.equal(result.body.errors.length, 1);
+      assert.match(result.body.errors[0], message);
+    }
+  }
+  assert.equal(fetchMock.mock.callCount(), 0);
+
+  const result = await call(otpHandler, { ...payload, email: 'test@implicit-mx.example' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.sms_sent, true);
+});
+
 test('OTP status follows sending and explicit manual review', async t => {
+  t.mock.method(Resolver.prototype, 'resolveMx', async () => [{ exchange: 'mx.example.com', priority: 10 }]);
   const originalFetch = globalThis.fetch;
   let smsFails = false;
   let intakeFails = false;
@@ -143,7 +204,8 @@ test('Slack distinguishes pending verification and a later missing-code report',
   assert.equal(messages.length, 2);
 });
 
-test('verified signup returns a non-reversible conversion ID only after account creation', async () => {
+test('verified signup returns a non-reversible conversion ID only after account creation', async t => {
+  t.mock.method(Resolver.prototype, 'resolveMx', async () => [{ exchange: 'mx.example.com', priority: 10 }]);
   const originalFetch = globalThis.fetch;
   const saved = Object.fromEntries(['BACKEND_SIGNUP_URL', 'SOFY_SIGNUP_TOKEN', 'HUBSPOT_API_KEY'].map(key => [key, process.env[key]]));
   process.env.BACKEND_SIGNUP_URL = 'https://backend.example/signup';

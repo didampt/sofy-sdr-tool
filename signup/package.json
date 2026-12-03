@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",
+    "disposable-domains": "2.0.11",
     "libphonenumber-js": "^1.11.20"
   }
 }

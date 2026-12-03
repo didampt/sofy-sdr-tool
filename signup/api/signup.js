@@ -58,8 +58,8 @@ export default async function handler(req, res) {
   const ipLimit = await rateLimit(`submit:ip:${ip}`, 20, 60 * 60);
   if (!ipLimit.ok) return json(res, 429, { error: 'Trop de tentatives.', retry_after: ipLimit.retryAfter });
 
-  const { errors, normalized } = validateSignupPayload(body);
-  if (errors.length) return json(res, 400, { error: 'Validation failed', errors });
+  const { errors, normalized, status } = await validateSignupPayload(body);
+  if (errors.length) return json(res, status, { error: 'Validation failed', errors });
 
   const manualSmsReview = body.sms_verification_status === 'not_received';
   const otp = manualSmsReview
