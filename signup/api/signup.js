@@ -1,7 +1,6 @@
 import {
   clientIp,
-  claimOtpForManualReview,
-  consumeOtp,
+  consumeSignupOtp,
   hashKey,
   json,
   rateLimit,
@@ -62,9 +61,17 @@ export default async function handler(req, res) {
   if (errors.length) return json(res, status, { error: 'Validation failed', errors });
 
   const manualSmsReview = body.sms_verification_status === 'not_received';
-  const otp = manualSmsReview
-    ? await claimOtpForManualReview({ token: body.otp_token, email: normalized.email, phone: normalized.phone })
-    : await consumeOtp({ token: body.otp_token, code: body.otp_code, email: normalized.email, phone: normalized.phone });
+  const otp = await consumeSignupOtp({
+    token: body.otp_token, code: body.otp_code,
+    email: normalized.email, phone: normalized.phone, ip, manualReview: manualSmsReview
+  });
+  if (otp.retryAfter) {
+    res.setHeader('Retry-After', String(otp.retryAfter));
+    return json(res, 429, {
+      error: `Une seule inscription est autorisée toutes les 5 minutes par adresse IP. Réessayez dans ${otp.retryAfter} s.`,
+      retry_after: otp.retryAfter
+    });
+  }
   if (!otp.ok) return json(res, 401, { error: otp.error || 'Code de validation invalide.' });
 
   const conversion = { id: hashKey(`signup:${body.signup_reference || body.otp_token}`) };

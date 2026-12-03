@@ -6,6 +6,7 @@ export const sql = dbUrl ? neon(dbUrl) : null;
 
 const memoryBuckets = new Map();
 const memoryOtps = new Map();
+const signupCooldownSeconds = 5 * 60;
 
 export function json(res, status, payload) {
   res.statusCode = status;
@@ -76,30 +77,34 @@ export async function readBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
-export async function rateLimit(key, limit, windowSeconds) {
-  const bucket = hashKey(key);
+function rateLimitInMemory(bucket, limit, windowSeconds) {
   const now = Date.now();
-
-  if (!sql) {
-    const current = memoryBuckets.get(bucket);
-    if (!current || current.resetAt <= now) {
-      memoryBuckets.set(bucket, { count: 1, resetAt: now + windowSeconds * 1000 });
-      return { ok: true, remaining: limit - 1 };
-    }
-    current.count += 1;
-    return {
-      ok: current.count <= limit,
-      remaining: Math.max(0, limit - current.count),
-      retryAfter: Math.ceil((current.resetAt - now) / 1000)
-    };
+  const current = memoryBuckets.get(bucket);
+  if (!current || current.resetAt <= now) {
+    memoryBuckets.set(bucket, { count: 1, resetAt: now + windowSeconds * 1000 });
+    return { ok: true, remaining: limit - 1 };
   }
+  current.count += 1;
+  return {
+    ok: current.count <= limit,
+    remaining: Math.max(0, limit - current.count),
+    retryAfter: Math.ceil((current.resetAt - now) / 1000)
+  };
+}
 
+async function ensureRateLimitSchema() {
   await sql`CREATE TABLE IF NOT EXISTS signup_rate_limits (
     key TEXT PRIMARY KEY,
     count INTEGER NOT NULL DEFAULT 0,
     reset_at TIMESTAMPTZ NOT NULL
   )`;
+}
 
+export async function rateLimit(key, limit, windowSeconds) {
+  const bucket = hashKey(key);
+  if (!sql) return rateLimitInMemory(bucket, limit, windowSeconds);
+
+  await ensureRateLimitSchema();
   const rows = await sql`
     INSERT INTO signup_rate_limits (key, count, reset_at)
     VALUES (${bucket}, 1, NOW() + (${windowSeconds}::int * INTERVAL '1 second'))
@@ -168,45 +173,75 @@ export async function storeOtp({ token, code, email, phone, ttlSeconds = 600 }) 
   `;
 }
 
-export async function consumeOtp({ token, code, email, phone }) {
+export async function consumeSignupOtp({ token, code, email, phone, ip, manualReview }) {
   const normalizedToken = String(token || '').trim();
   const normalizedCode = String(code || '').replace(/\s/g, '');
   const normalizedEmail = normalizeEmail(email);
   const normalizedPhone = String(phone || '').trim();
-  if (!/^[0-9]{6}$/.test(normalizedCode) || !normalizedToken) {
+  const expiredError = 'Code expiré. Demandez un nouveau code.';
+  if (manualReview && !normalizedToken) {
+    return { ok: false, error: 'Demandez un nouveau code avant de signaler ce problème.' };
+  }
+  if (!manualReview && (!/^[0-9]{6}$/.test(normalizedCode) || !normalizedToken)) {
     return { ok: false, error: 'Code de validation invalide.' };
   }
 
+  const bucket = hashKey(`signup:ip:${ip}`);
+  const codeHash = manualReview ? null : otpHash(normalizedToken, normalizedCode, normalizedEmail, normalizedPhone);
   if (!sql) {
     const current = memoryOtps.get(normalizedToken);
     if (!current || current.consumed || current.expiresAt <= Date.now()) {
-      return { ok: false, error: 'Code expiré. Demandez un nouveau code.' };
+      return { ok: false, error: expiredError };
     }
     if (current.email !== normalizedEmail || current.phone !== normalizedPhone) {
-      return { ok: false, error: 'Code de validation invalide.' };
+      return { ok: false, error: manualReview ? expiredError : 'Code de validation invalide.' };
     }
-    if (current.codeHash !== otpHash(normalizedToken, normalizedCode, normalizedEmail, normalizedPhone)) {
+    if (!manualReview && current.codeHash !== codeHash) {
       return { ok: false, error: 'Code de validation incorrect.' };
     }
+    const limit = rateLimitInMemory(bucket, 1, signupCooldownSeconds);
+    if (!limit.ok) return limit;
+
     current.consumed = true;
     memoryOtps.delete(normalizedToken);
-    return { ok: true };
+    return { ok: true, code: manualReview ? current.code : null };
   }
 
   await ensureOtpSchema();
-  const codeHash = otpHash(normalizedToken, normalizedCode, normalizedEmail, normalizedPhone);
-  const rows = await sql`
-    UPDATE signup_otps
-    SET consumed_at = NOW()
-    WHERE token = ${normalizedToken}
-      AND code_hash = ${codeHash}
-      AND email = ${normalizedEmail}
-      AND phone = ${normalizedPhone}
-      AND consumed_at IS NULL
-      AND expires_at > NOW()
-    RETURNING token
+  await ensureRateLimitSchema();
+
+  // Lock the OTP and claim the IP slot in one statement so concurrent requests
+  // share the cooldown and a rate-limited request can retry with the same OTP.
+  const [claim] = await sql`
+    WITH eligible_otp AS (
+      SELECT token FROM signup_otps
+      WHERE token = ${normalizedToken}
+        AND email = ${normalizedEmail}
+        AND phone = ${normalizedPhone}
+        AND (${manualReview}::boolean OR code_hash = ${codeHash})
+        AND consumed_at IS NULL
+        AND expires_at > NOW()
+      FOR UPDATE
+    ), ip_slot AS (
+      INSERT INTO signup_rate_limits (key, count, reset_at)
+      SELECT ${bucket}, 1, NOW() + (${signupCooldownSeconds}::int * INTERVAL '1 second') FROM eligible_otp
+      ON CONFLICT (key) DO UPDATE SET
+        count = CASE WHEN signup_rate_limits.reset_at <= NOW() THEN 1 ELSE 2 END,
+        reset_at = CASE WHEN signup_rate_limits.reset_at <= NOW() THEN EXCLUDED.reset_at ELSE signup_rate_limits.reset_at END
+      RETURNING count, CEIL(EXTRACT(EPOCH FROM (reset_at - NOW())))::int AS retry_after
+    ), claimed_otp AS (
+      UPDATE signup_otps
+      SET consumed_at = NOW()
+      FROM eligible_otp, ip_slot
+      WHERE signup_otps.token = eligible_otp.token AND ip_slot.count = 1
+      RETURNING signup_otps.code_encrypted
+    )
+    SELECT ip_slot.count = 1 AS ok, ip_slot.retry_after, claimed_otp.code_encrypted
+    FROM ip_slot LEFT JOIN claimed_otp ON true
   `;
-  if (rows.length) return { ok: true };
+  if (claim?.ok) return { ok: true, code: manualReview ? decryptOtpCode(claim.code_encrypted) : null };
+  if (claim) return { ok: false, retryAfter: claim.retry_after };
+  if (manualReview) return { ok: false, error: expiredError };
 
   const active = await sql`
     SELECT token FROM signup_otps
@@ -218,42 +253,7 @@ export async function consumeOtp({ token, code, email, phone }) {
   `;
   return active.length
     ? { ok: false, error: 'Code de validation incorrect.' }
-    : { ok: false, error: 'Code expiré. Demandez un nouveau code.' };
-}
-
-// A manual-review request must follow an issued OTP and makes that OTP unusable.
-export async function claimOtpForManualReview({ token, email, phone }) {
-  const normalizedToken = String(token || '').trim();
-  const normalizedEmail = normalizeEmail(email);
-  const normalizedPhone = String(phone || '').trim();
-  if (!normalizedToken) return { ok: false, error: 'Demandez un nouveau code avant de signaler ce problème.' };
-
-  if (!sql) {
-    const current = memoryOtps.get(normalizedToken);
-    if (!current || current.consumed || current.expiresAt <= Date.now()
-      || current.email !== normalizedEmail || current.phone !== normalizedPhone) {
-      return { ok: false, error: 'Code expiré. Demandez un nouveau code.' };
-    }
-    const code = current.code || null;
-    current.consumed = true;
-    memoryOtps.delete(normalizedToken);
-    return { ok: true, code };
-  }
-
-  await ensureOtpSchema();
-  const rows = await sql`
-    UPDATE signup_otps
-    SET consumed_at = NOW()
-    WHERE token = ${normalizedToken}
-      AND email = ${normalizedEmail}
-      AND phone = ${normalizedPhone}
-      AND consumed_at IS NULL
-      AND expires_at > NOW()
-    RETURNING code_encrypted
-  `;
-  return rows.length
-    ? { ok: true, code: decryptOtpCode(normalizedToken, rows[0].code_encrypted) }
-    : { ok: false, error: 'Code expiré. Demandez un nouveau code.' };
+    : { ok: false, error: expiredError };
 }
 
 export function requireEnv(name) {

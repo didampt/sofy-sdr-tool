@@ -10,6 +10,7 @@ process.env.SOFY_SCRAP_HOTLEAD_URL = 'https://sdr.example/intake';
 process.env.SIGNUP_HOTLEAD_TOKEN = 'test-token';
 const otpHandler = (await import('../api/signup-otp.js')).default;
 const signupHandler = (await import('../api/signup.js')).default;
+const { storeOtp } = await import('../api/_lib.js');
 const payload = {
   first_name: 'Test', last_name: 'Signup', email: 'otp-test@example.com',
   phone: '+33612345678', country: 'France', country_code: 'FR',
@@ -17,10 +18,11 @@ const payload = {
   company: { name: 'Test', siret: '12345678901234', secteur: 'Commerce' }
 };
 let requestNumber = 0;
-async function call(handler, body) {
-  const res = { setHeader() {}, end(value) { this.body = JSON.parse(value); } };
-  await handler({ method: 'POST', body, headers: {}, socket: { remoteAddress: `otp-test-${++requestNumber}` } }, res);
-  return { status: res.statusCode, body: res.body };
+async function call(handler, body, ip = `otp-test-${++requestNumber}`) {
+  const headers = {};
+  const res = { setHeader(name, value) { headers[name] = value; }, end(value) { this.body = JSON.parse(value); } };
+  await handler({ method: 'POST', body, headers: {}, socket: { remoteAddress: ip } }, res);
+  return { status: res.statusCode, body: res.body, headers };
 }
 function reply(body, status = 200) { return new Response(JSON.stringify(body), { status }); }
 
@@ -160,6 +162,59 @@ test('OTP status follows sending and explicit manual review', async t => {
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('one signup per IP every five minutes across verified and manual-review submissions', async t => {
+  t.mock.method(Resolver.prototype, 'resolveMx', async () => [{ exchange: 'mx.example.com', priority: 10 }]);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const env = ['BACKEND_SIGNUP_URL', 'SOFY_SIGNUP_TOKEN', 'HUBSPOT_API_KEY'];
+  const saved = Object.fromEntries(env.map(key => [key, process.env[key]]));
+  process.env.BACKEND_SIGNUP_URL = 'https://backend.example/signup';
+  process.env.SOFY_SIGNUP_TOKEN = 'test-only';
+  delete process.env.HUBSPOT_API_KEY;
+  t.after(() => {
+    for (const key of env) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+  let recordedSignups = 0;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url === process.env.SOFY_SCRAP_HOTLEAD_URL) recordedSignups++;
+    return reply({ ok: true });
+  });
+
+  const code = '123456';
+  const verified = { ...payload, otp_token: 'rate-1', otp_code: code };
+  const manual = { ...payload, otp_token: 'rate-2', sms_verification_status: 'not_received' };
+  const other = { ...manual, otp_token: 'rate-3' };
+  for (const input of [verified, manual, other]) {
+    await storeOtp({ token: input.otp_token, email: input.email, phone: input.phone, code });
+  }
+
+  const ip = '192.0.2.1';
+  const invalid = await call(signupHandler, { ...verified, otp_code: '000000' }, ip);
+  assert.equal(invalid.status, 401);
+
+  const requests = [verified, manual];
+  const results = await Promise.all(requests.map(input => call(signupHandler, input, ip)));
+  const blocked = results.findIndex(result => result.status === 429);
+  assert.notEqual(blocked, -1);
+  assert.equal(results[1 - blocked].status, blocked === 0 ? 202 : 201);
+  assert.equal(results[blocked].headers['Retry-After'], '300');
+  assert.equal(results[blocked].body.retry_after, 300);
+  assert.equal(recordedSignups, 1);
+  assert.equal((await call(signupHandler, other, '192.0.2.2')).status, 202);
+
+  now += 299_000;
+  const stillBlocked = await call(signupHandler, requests[blocked], ip);
+  assert.equal(stillBlocked.status, 429);
+  assert.equal(stillBlocked.body.retry_after, 1);
+  now += 1_000;
+  const retried = await call(signupHandler, requests[blocked], ip);
+  assert.equal(retried.status, blocked === 0 ? 201 : 202);
+  assert.equal(recordedSignups, 3);
 });
 
 test('Slack distinguishes pending verification and a later missing-code report', async () => {
