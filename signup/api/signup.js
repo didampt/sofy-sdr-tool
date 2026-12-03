@@ -61,8 +61,9 @@ export default async function handler(req, res) {
   if (errors.length) return json(res, status, { error: 'Validation failed', errors });
 
   const manualSmsReview = body.sms_verification_status === 'not_received';
+  const signupReference = String(body.otp_token || '').trim();
   const otp = await consumeSignupOtp({
-    token: body.otp_token, code: body.otp_code,
+    token: signupReference, code: body.otp_code,
     email: normalized.email, phone: normalized.phone, ip, manualReview: manualSmsReview
   });
   if (otp.retryAfter) {
@@ -74,7 +75,7 @@ export default async function handler(req, res) {
   }
   if (!otp.ok) return json(res, 401, { error: otp.error || 'Code de validation invalide.' });
 
-  const conversion = { id: hashKey(`signup:${body.signup_reference || body.otp_token}`) };
+  const conversion = { id: hashKey(`signup:${signupReference}`) };
 
   if (manualSmsReview) {
     normalized.sms_verification_status = 'not_received';
@@ -83,7 +84,7 @@ export default async function handler(req, res) {
     try {
       await postJson(requireEnv('SOFY_SCRAP_HOTLEAD_URL'), requireEnv('SIGNUP_HOTLEAD_TOKEN'), {
         ...normalized,
-        otp_token: body.signup_reference || body.otp_token
+        otp_token: signupReference
       });
       // A saved manual-review request is a signup lead even before account creation.
       const hubspotResult = await capture('HubSpot', syncSignupToHubSpot(normalized));
@@ -124,7 +125,7 @@ export default async function handler(req, res) {
 
     const hotleadPayload = {
       ...normalized,
-      otp_token: body.signup_reference || body.otp_token,
+      otp_token: signupReference,
       signup_account: accountResult.value
     };
     const [hotleadResult, hubspotResult] = await Promise.all([

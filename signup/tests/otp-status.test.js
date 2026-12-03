@@ -8,13 +8,17 @@ delete process.env.POSTGRES_URL;
 process.env.SOFY_V2_API_KEY = 'test-key';
 process.env.SOFY_SCRAP_HOTLEAD_URL = 'https://sdr.example/intake';
 process.env.SIGNUP_HOTLEAD_TOKEN = 'test-token';
+process.env.TURNSTILE_SECRET_KEY = 'test-turnstile-secret';
 const otpHandler = (await import('../api/signup-otp.js')).default;
 const signupHandler = (await import('../api/signup.js')).default;
 const { storeOtp } = await import('../api/_lib.js');
+const siteverify = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const validTurnstile = { success: true, action: 'signup', hostname: 'signup.sofy.fr' };
 const payload = {
   first_name: 'Test', last_name: 'Signup', email: 'otp-test@example.com',
   phone: '+33612345678', country: 'France', country_code: 'FR',
   fonction: 'Direction', password: 'Example-Test123!', cgv_accepted: true,
+  'cf-turnstile-response': 'test-turnstile-token',
   company: { name: 'Test', siret: '12345678901234', secteur: 'Commerce' }
 };
 let requestNumber = 0;
@@ -43,7 +47,7 @@ test('signup rejects disposable and non-mail domains before sending SMS or provi
     if (domain === 'implicit-mx.example') return ['2001:db8::1'];
     throw dnsError('ENODATA');
   });
-  const fetchMock = t.mock.method(globalThis, 'fetch', async () => reply({ ok: true }));
+  const fetchMock = t.mock.method(globalThis, 'fetch', async url => reply(url === siteverify ? validTurnstile : { ok: true }));
 
   for (const [email, message] of [
     [' Test@MAILINATOR.COM ', /temporaires/],
@@ -85,6 +89,94 @@ test('signup rejects disposable and non-mail domains before sending SMS or provi
   assert.equal(result.body.sms_sent, true);
 });
 
+test('Turnstile gates the first SMS and resends require the same verified signup session', async t => {
+  t.mock.method(Resolver.prototype, 'resolveMx', async () => [{ exchange: 'mx.example.com', priority: 10 }]);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const ip = '192.0.2.10';
+  let smsCalls = 0;
+  const smsCodes = [];
+  let intakeCalls = 0;
+  let tokenRedeemed = false;
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === siteverify) {
+      assert.equal(options.method, 'POST');
+      assert.equal(options.body.get('secret'), 'test-turnstile-secret');
+      assert.equal(options.body.get('remoteip'), ip);
+      switch (options.body.get('response')) {
+        case 'wrong-action': return reply({ ...validTurnstile, action: 'contact' });
+        case 'wrong-host': return reply({ ...validTurnstile, hostname: 'other.example' });
+        case 'unavailable': return reply({}, 503);
+        case 'fresh':
+          if (!tokenRedeemed) {
+            tokenRedeemed = true;
+            return reply(validTurnstile);
+          }
+          return reply({ success: false, 'error-codes': ['timeout-or-duplicate'] });
+        default: return reply({ success: false });
+      }
+    }
+    if (url === 'https://api.sofy.fr/v2/sms') {
+      smsCalls++;
+      smsCodes.push(JSON.parse(options.body).body.match(/\b\d{6}\b/)[0]);
+      return reply({ id: 'sms-test' });
+    }
+    assert.equal(url, process.env.SOFY_SCRAP_HOTLEAD_URL);
+    assert.equal(JSON.parse(options.body)['cf-turnstile-response'], undefined);
+    intakeCalls++;
+    return reply({ ok: true });
+  });
+  const send = token => call(otpHandler, { ...payload, 'cf-turnstile-response': token }, ip);
+
+  assert.equal((await send(undefined)).status, 403);
+  assert.equal((await send('a'.repeat(2049))).status, 403);
+  assert.equal(fetchMock.mock.callCount(), 0);
+  for (const token of ['invalid', 'wrong-action', 'wrong-host']) {
+    assert.equal((await send(token)).status, 403);
+  }
+  assert.equal((await send('unavailable')).status, 503);
+  assert.equal(smsCalls, 0);
+  assert.equal(intakeCalls, 0);
+
+  const accepted = await send('fresh');
+  assert.equal(accepted.status, 200);
+  assert.equal(accepted.body.sms_sent, true);
+  assert.equal((await send('fresh')).status, 403);
+  assert.equal(smsCalls, 1);
+  assert.equal(intakeCalls, 1);
+
+  const resend = (changes = {}) => call(otpHandler, {
+    ...payload, 'cf-turnstile-response': undefined, otp_token: accepted.body.otp_token, ...changes
+  });
+  const beforeResends = fetchMock.mock.callCount();
+  assert.equal((await resend({ otp_token: 'a'.repeat(32) })).status, 410);
+  assert.equal((await resend({ email: 'another@example.com' })).status, 410);
+  assert.equal((await resend({ phone: '+33687654321' })).status, 410);
+
+  const legacyToken = 'b'.repeat(32);
+  await storeOtp({ token: legacyToken, code: '123456', email: payload.email, phone: payload.phone });
+  assert.equal((await resend({ otp_token: legacyToken })).status, 410);
+  const legacySignup = { ...payload, 'cf-turnstile-response': undefined, otp_token: legacyToken, otp_code: '123456' };
+  assert.equal((await call(signupHandler, legacySignup)).status, 401);
+  assert.equal((await call(signupHandler, { ...legacySignup, sms_verification_status: 'not_received' })).status, 401);
+  assert.equal(fetchMock.mock.callCount(), beforeResends);
+
+  now += 60_000;
+  const resent = await resend();
+  assert.equal(resent.status, 200);
+  assert.equal(resent.body.otp_token, accepted.body.otp_token);
+  assert.equal(resent.body.signup_reference, accepted.body.signup_reference);
+  assert.equal(smsCodes[1], smsCodes[0]);
+  assert.equal(fetchMock.mock.callCount(), beforeResends + 2);
+
+  now += 600_000;
+  const expired = await resend();
+  assert.equal(expired.status, 410);
+  assert.equal(expired.body.code, 'OTP_SESSION_EXPIRED');
+  assert.equal(smsCalls, 2);
+  assert.equal(intakeCalls, 2);
+});
+
 test('OTP status follows sending and explicit manual review', async t => {
   t.mock.method(Resolver.prototype, 'resolveMx', async () => [{ exchange: 'mx.example.com', priority: 10 }]);
   const originalFetch = globalThis.fetch;
@@ -94,6 +186,7 @@ test('OTP status follows sending and explicit manual review', async t => {
   let sentCode;
   const records = [];
   globalThis.fetch = async (url, options) => {
+    if (url === siteverify) return reply(validTurnstile);
     const body = JSON.parse(options.body);
     if (url === 'https://api.sofy.fr/v2/sms') {
       sentCode = body.body.match(/\b\d{6}\b/)[0];
@@ -119,7 +212,7 @@ test('OTP status follows sending and explicit manual review', async t => {
     await t.test('explicit missing-code report updates the same signup without creating an account', async () => {
       const result = await call(signupHandler, {
         ...payload, otp_token: challenge.body.otp_token,
-        signup_reference: challenge.body.signup_reference, sms_verification_status: 'not_received'
+        signup_reference: 'unrelated-record', sms_verification_status: 'not_received'
       });
       assert.equal(result.status, 202);
       assert.match(result.body.conversion.id, /^[a-f0-9]{64}$/);
@@ -138,12 +231,16 @@ test('OTP status follows sending and explicit manual review', async t => {
       assert.equal(records.length, count);
     });
     await t.test('a send failure still records the manual-review warning', async () => {
+      const issued = await call(otpHandler, payload);
+      assert.equal(issued.status, 200);
       smsFails = true;
-      const result = await call(otpHandler, { ...payload, signup_reference: 'stable-reference' });
+      const result = await call(otpHandler, {
+        ...payload, 'cf-turnstile-response': undefined, otp_token: issued.body.otp_token
+      });
       assert.equal(result.body.sms_sent, false);
       assert.equal(records.at(-1).sms_verification_status, 'not_received');
       assert.equal(records.at(-1).sms_verification_code, sentCode);
-      assert.equal(records.at(-1).otp_token, 'stable-reference');
+      assert.equal(records.at(-1).otp_token, issued.body.signup_reference);
     });
     await t.test('failed manual-review persistence returns no conversion', async () => {
       smsFails = false;
@@ -190,7 +287,7 @@ test('one signup per IP every five minutes across verified and manual-review sub
   const manual = { ...payload, otp_token: 'rate-2', sms_verification_status: 'not_received' };
   const other = { ...manual, otp_token: 'rate-3' };
   for (const input of [verified, manual, other]) {
-    await storeOtp({ token: input.otp_token, email: input.email, phone: input.phone, code });
+    await storeOtp({ token: input.otp_token, email: input.email, phone: input.phone, code, turnstileVerified: true });
   }
 
   const ip = '192.0.2.1';
@@ -269,6 +366,7 @@ test('verified signup returns a non-reversible conversion ID only after account 
   let sentCode;
   let backendPayload;
   globalThis.fetch = async (url, options) => {
+    if (url === siteverify) return reply(validTurnstile);
     const request = JSON.parse(options.body);
     if (url === 'https://api.sofy.fr/v2/sms') {
       sentCode = request.body.match(/\b\d{6}\b/)[0];
@@ -284,7 +382,10 @@ test('verified signup returns a non-reversible conversion ID only after account 
     const input = { ...payload, email: 'confirmed@example.com', tracking: { original: { gbraid: 'braid', wbraid: 'web-braid', utm_campaign: 'sms' } } };
     const challenge = await call(otpHandler, input);
     assert.equal(challenge.status, 200);
-    const result = await call(signupHandler, { ...input, otp_code: sentCode, otp_token: challenge.body.otp_token, signup_reference: challenge.body.signup_reference });
+    const result = await call(signupHandler, {
+      ...input, 'cf-turnstile-response': undefined,
+      otp_code: sentCode, otp_token: challenge.body.otp_token
+    });
     assert.equal(result.status, 201);
     assert.match(result.body.conversion.id, /^[a-f0-9]{64}$/);
     assert.notEqual(result.body.conversion.id, challenge.body.otp_token);

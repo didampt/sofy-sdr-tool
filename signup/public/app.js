@@ -1,5 +1,6 @@
 import { initHubSpotAttribution } from './hubspot.js';
 import { initAttribution, trackConfirmedSignup } from './tracking.js';
+import { createSignupTurnstile } from './turnstile.js';
 import { getCountryCallingCode, parsePhoneNumberFromString } from 'https://cdn.jsdelivr.net/npm/libphonenumber-js@1.11.20/+esm';
 
 const ISO_COUNTRIES = [
@@ -103,6 +104,7 @@ const secteurOptions = textItems([
 ]);
 
 const form = document.querySelector('#signupForm');
+const signupTurnstile = createSignupTurnstile(document.querySelector('#signupTurnstile'));
 const phoneInput = document.querySelector('#phone');
 const companySection = document.querySelector('#companySection');
 const companyName = document.querySelector('#companyName');
@@ -151,7 +153,6 @@ let selectedCompanyActivity = '';
 let abortSearch = null;
 let signupCompleted = false;
 let otpToken = '';
-let signupReference = '';
 let missingOtpTimer = null;
 let previewMode = '';
 let pendingSignupPayload = null;
@@ -527,7 +528,6 @@ function otpPayload(payload, manualSmsReview = false) {
   return {
     ...payload,
     otp_token: otpToken,
-    signup_reference: signupReference || otpToken,
     otp_code: otpCode.value.trim(),
     ...(manualSmsReview ? { sms_verification_status: 'not_received' } : {})
   };
@@ -570,7 +570,6 @@ function resetOtpStep() {
   missingOtpTimer = null;
   missingOtpBtn.hidden = true;
   otpToken = '';
-  signupReference = '';
   pendingSignupPayload = null;
   form.classList.remove('is-otp-step');
   otpSection.hidden = true;
@@ -589,24 +588,37 @@ function showExistingEmailError() {
 }
 
 async function requestOtp(payload) {
+  if (submitBtn.disabled) return;
+  const currentOtpToken = otpToken;
+  const previousSubmitText = submitBtn.textContent;
   submitBtn.disabled = true;
   resendOtpBtn.disabled = true;
   missingOtpBtn.disabled = true;
-  submitBtn.textContent = 'Envoi du code...';
   try {
+    let verification = { otp_token: currentOtpToken };
+    if (!currentOtpToken) {
+      submitBtn.textContent = 'Vérification de sécurité…';
+      verification = { 'cf-turnstile-response': await signupTurnstile.getToken() };
+    }
+
+    submitBtn.textContent = 'Envoi du code…';
     const response = await fetch('/api/signup-otp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, ...(signupReference ? { signup_reference: signupReference } : {}) })
+      body: JSON.stringify({ ...payload, ...verification })
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const details = data.errors ? data.errors.join('<br>') : (data.detail || data.error || 'Erreur inconnue');
+      if (data.code === 'OTP_SESSION_EXPIRED') {
+        resetOtpStep();
+        setError(details);
+        return;
+      }
       throw new Error(details);
     }
-    otpToken = data.otp_token || '';
-    signupReference = data.signup_reference || signupReference || otpToken;
-    if (!otpToken) throw new Error('Code envoyé, mais jeton de validation manquant.');
+    if (!data.otp_token) throw new Error('Code envoyé, mais jeton de validation manquant.');
+    otpToken = data.otp_token;
     pendingSignupPayload = payload;
     setOtpValue('', 0, false);
     showOtpStep();
@@ -615,8 +627,10 @@ async function requestOtp(payload) {
       : '<div>Code envoyé par SMS. Il expire dans 10 minutes.</div>', 'info');
   } catch (err) {
     setError(err.message);
-    resetOtpStep();
+    if (otpToken) submitBtn.textContent = previousSubmitText;
+    else resetOtpStep();
   } finally {
+    if (!currentOtpToken) signupTurnstile.reset();
     submitBtn.disabled = false;
     resendOtpBtn.disabled = false;
     missingOtpBtn.disabled = false;

@@ -135,6 +135,7 @@ async function ensureOtpSchema() {
     token TEXT PRIMARY KEY,
     code_hash TEXT NOT NULL,
     code_encrypted TEXT,
+    turnstile_verified BOOLEAN NOT NULL DEFAULT FALSE,
     email TEXT NOT NULL,
     phone TEXT NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
@@ -142,11 +143,14 @@ async function ensureOtpSchema() {
     consumed_at TIMESTAMPTZ DEFAULT NULL,
     created_at TIMESTAMPTZ DEFAULT NOW()
   )`;
-  await sql`ALTER TABLE signup_otps ADD COLUMN IF NOT EXISTS code_encrypted TEXT`;
+  await sql`ALTER TABLE signup_otps
+    ADD COLUMN IF NOT EXISTS code_encrypted TEXT,
+    ADD COLUMN IF NOT EXISTS turnstile_verified BOOLEAN NOT NULL DEFAULT FALSE
+  `;
   await sql`CREATE INDEX IF NOT EXISTS idx_signup_otps_expires ON signup_otps (expires_at)`;
 }
 
-export async function storeOtp({ token, code, email, phone, ttlSeconds = 600 }) {
+export async function storeOtp({ token, code, email, phone, turnstileVerified = false, ttlSeconds = 600 }) {
   const normalizedEmail = normalizeEmail(email);
   const normalizedPhone = String(phone || '').trim();
   const codeHash = otpHash(token, code, normalizedEmail, normalizedPhone);
@@ -158,6 +162,7 @@ export async function storeOtp({ token, code, email, phone, ttlSeconds = 600 }) 
       code: String(code),
       email: normalizedEmail,
       phone: normalizedPhone,
+      turnstileVerified,
       attempts: 0,
       expiresAt: Date.now() + ttlSeconds * 1000,
       consumed: false
@@ -168,9 +173,36 @@ export async function storeOtp({ token, code, email, phone, ttlSeconds = 600 }) 
   await ensureOtpSchema();
   await sql`DELETE FROM signup_otps WHERE expires_at <= NOW() - INTERVAL '1 hour' OR consumed_at IS NOT NULL`;
   await sql`
-    INSERT INTO signup_otps (token, code_hash, code_encrypted, email, phone, expires_at)
-    VALUES (${token}, ${codeHash}, ${codeEncrypted}, ${normalizedEmail}, ${normalizedPhone}, NOW() + (${ttlSeconds}::int * INTERVAL '1 second'))
+    INSERT INTO signup_otps (token, code_hash, code_encrypted, email, phone, turnstile_verified, expires_at)
+    VALUES (${token}, ${codeHash}, ${codeEncrypted}, ${normalizedEmail}, ${normalizedPhone}, ${turnstileVerified}, NOW() + (${ttlSeconds}::int * INTERVAL '1 second'))
   `;
+}
+
+// Resend the current code so the same verified signup session can only be consumed once.
+export async function refreshSignupOtp({ token, email, phone, ttlSeconds = 600 }) {
+  const normalizedEmail = normalizeEmail(email);
+  const normalizedPhone = String(phone || '').trim();
+  if (!sql) {
+    const current = memoryOtps.get(token);
+    const now = Date.now();
+    if (!current?.turnstileVerified || current.consumed || current.expiresAt <= now
+      || current.email !== normalizedEmail || current.phone !== normalizedPhone) return null;
+    current.expiresAt = Math.max(current.expiresAt, now + ttlSeconds * 1000);
+    return current.code;
+  }
+
+  await ensureOtpSchema();
+  const [current] = await sql`
+    UPDATE signup_otps SET expires_at = GREATEST(expires_at, NOW() + (${ttlSeconds}::int * INTERVAL '1 second'))
+    WHERE token = ${token}
+      AND email = ${normalizedEmail}
+      AND phone = ${normalizedPhone}
+      AND turnstile_verified
+      AND consumed_at IS NULL
+      AND expires_at > NOW()
+    RETURNING code_encrypted
+  `;
+  return decryptOtpCode(token, current?.code_encrypted);
 }
 
 export async function consumeSignupOtp({ token, code, email, phone, ip, manualReview }) {
@@ -190,7 +222,7 @@ export async function consumeSignupOtp({ token, code, email, phone, ip, manualRe
   const codeHash = manualReview ? null : otpHash(normalizedToken, normalizedCode, normalizedEmail, normalizedPhone);
   if (!sql) {
     const current = memoryOtps.get(normalizedToken);
-    if (!current || current.consumed || current.expiresAt <= Date.now()) {
+    if (!current?.turnstileVerified || current.consumed || current.expiresAt <= Date.now()) {
       return { ok: false, error: expiredError };
     }
     if (current.email !== normalizedEmail || current.phone !== normalizedPhone) {
@@ -218,6 +250,7 @@ export async function consumeSignupOtp({ token, code, email, phone, ip, manualRe
       WHERE token = ${normalizedToken}
         AND email = ${normalizedEmail}
         AND phone = ${normalizedPhone}
+        AND turnstile_verified
         AND (${manualReview}::boolean OR code_hash = ${codeHash})
         AND consumed_at IS NULL
         AND expires_at > NOW()
@@ -248,6 +281,7 @@ export async function consumeSignupOtp({ token, code, email, phone, ip, manualRe
     WHERE token = ${normalizedToken}
       AND email = ${normalizedEmail}
       AND phone = ${normalizedPhone}
+      AND turnstile_verified
       AND consumed_at IS NULL
       AND expires_at > NOW()
   `;
